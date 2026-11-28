@@ -1,38 +1,51 @@
 [theme]
 base = "light"
-primaryColor = "#2563eb"
+primaryColor = "#0f62fe"
 font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
 headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
-baseRadius = "0.5rem"
-showWidgetBorder = true
-showSidebarBorder = true
-paddingTop = "2.2rem"
+baseFontSize = 15
+headingFontSizes = ["1.6rem", "1.2rem", "1.05rem", "0.95rem", "0.875rem", "0.8rem"]
+headingFontWeights = [700, 600, 600, 600, 500, 500]
+baseRadius = "0.625rem"
+buttonRadius = "0.5rem"
+paddingTop = "1.5rem"
 paddingBottom = "2rem"
+linkUnderline = false
 
 [theme.light]
-backgroundColor = "#f8fafc"
-secondaryBackgroundColor = "#ffffff"
-textColor = "#0f172a"
-borderColor = "#e2e8f0"
-primaryColor = "#2563eb"
-linkColor = "#1d4ed8"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f6f9"
+textColor = "#111827"
+borderColor = "#e5e7eb"
+primaryColor = "#0f62fe"
+linkColor = "#0f62fe"
+redColor = "#dc2626"
+orangeColor = "#d97706"
+greenColor = "#16a34a"
+blueColor = "#0f62fe"
+grayColor = "#6b7280"
 
 [theme.light.sidebar]
-backgroundColor = "#f1f5f9"
+backgroundColor = "#f8fafc"
 secondaryBackgroundColor = "#ffffff"
-textColor = "#0f172a"
-borderColor = "#cbd5e1"
+textColor = "#111827"
+borderColor = "#e2e8f0"
 
 [theme.dark]
-backgroundColor = "#0b1120"
-secondaryBackgroundColor = "#111827"
-textColor = "#f1f5f9"
-borderColor = "#1e293b"
+backgroundColor = "#0d1117"
+secondaryBackgroundColor = "#161b22"
+textColor = "#f0f6fc"
+borderColor = "#30363d"
 primaryColor = "#3b82f6"
 linkColor = "#60a5fa"
+redColor = "#f87171"
+orangeColor = "#fbbf24"
+greenColor = "#4ade80"
+blueColor = "#60a5fa"
+grayColor = "#8b949e"
 
 [theme.dark.sidebar]
-backgroundColor = "#0f172a"
-secondaryBackgroundColor = "#1e293b"
-textColor = "#f1f5f9"
-borderColor = "#334155"
+backgroundColor = "#090d13"
+secondaryBackgroundColor = "#161b22"
+textColor = "#f0f6fc"
+borderColor = "#21262d"
