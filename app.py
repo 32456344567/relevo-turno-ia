@@ -41,7 +41,16 @@ def detect_current_shift() -> str:
     return "Día (06:00 - 18:00)" if 6 <= hour < 18 else "Noche (18:00 - 06:00)"
 
 
-# ---------------- SIDEBAR (CONFIG ONLY) ----------------
+# ---------------- SESSION DEFAULTS ----------------
+if "turno_sel" not in st.session_state:
+    st.session_state["turno_sel"] = detect_current_shift()
+if "sup_saliente" not in st.session_state:
+    st.session_state["sup_saliente"] = "Ing. Angelo"
+if "active_mode" not in st.session_state:
+    st.session_state["active_mode"] = "entregar"
+
+
+# ---------------- SIDEBAR (ADMIN / CONFIG ONLY) ----------------
 with st.sidebar:
     st.subheader("Ajustes", anchor=False)
     api_key = resolve_api_key()
@@ -67,8 +76,9 @@ with st.sidebar:
         width="stretch",
     ):
         db.reset_demo_db()
-        for k in ("pending_audit", "pending_source", "last_audio_hash"):
+        for k in ("pending_audit", "last_audio_hash"):
             st.session_state.pop(k, None)
+        st.toast("Datos de ejemplo reiniciados", icon=":material/restart_alt:")
         st.rerun()
 
     st.caption("Entorno de demostración con datos simulados (NDA-safe).")
@@ -76,15 +86,11 @@ with st.sidebar:
 
 # ---------------- DATA LOAD ----------------
 api_key = resolve_api_key()
-auto_shift = detect_current_shift()
 open_events = db.get_open_events()
 chronic_alerts = db.get_chronic_alerts(min_occurrences=2)
 latest_shift = db.get_latest_shift()
+open_count = len(open_events)
 
-if "turno_sel" not in st.session_state:
-    st.session_state["turno_sel"] = auto_shift
-if "sup_saliente" not in st.session_state:
-    st.session_state["sup_saliente"] = "Ing. Angelo"
 
 # ---------------- COMPACT HEADER ----------------
 with st.container(horizontal=True, vertical_alignment="center"):
@@ -101,17 +107,23 @@ with st.container(horizontal=True, vertical_alignment="center"):
 
 st.caption(f"{st.session_state['turno_sel']} · {st.session_state['sup_saliente']}")
 
-# ---------------- PRIMARY MODE SWITCH ----------------
-open_count = len(open_events)
-receive_label = (
-    f":material/inbox: Recibir ({open_count})"
-    if open_count > 0
-    else ":material/inbox: Recibir"
-)
+
+# ---------------- PRIMARY MODE SWITCH (STABLE KEYS) ----------------
+def format_mode(option: str) -> str:
+    if option == "entregar":
+        return ":material/mic: Entregar"
+    return (
+        f":material/inbox: Recibir ({open_count})"
+        if open_count > 0
+        else ":material/inbox: Recibir"
+    )
+
+
 mode = st.segmented_control(
     "Modo de relevo",
-    options=[":material/mic: Entregar", receive_label],
-    default=":material/mic: Entregar",
+    options=["entregar", "recibir"],
+    format_func=format_mode,
+    key="active_mode",
     width="stretch",
     label_visibility="collapsed",
 )
@@ -119,66 +131,82 @@ mode = st.segmented_control(
 st.space("small")
 
 # ==============================================================================
-# MODE 1: ENTREGAR TURNO (VOICE FIRST, ZERO CLUTTER)
+# MODE 1: ENTREGAR TURNO (VOICE FIRST + INSTANT 1-TAP EXAMPLES + EDITABLE PREVIEW)
 # ==============================================================================
-if mode == ":material/mic: Entregar":
-    demo_mode = st.toggle(
-        "Simular audio de ejemplo (modo demo)",
-        value=False,
-        help="Útil para probar en 1 clic sin micrófono",
+if mode == "entregar":
+    audio_val = st.audio_input(
+        "Dicta tu nota de salida (30–45 seg, habla natural)",
+        key="live_audio_input",
     )
-
-    if not demo_mode:
-        audio_val = st.audio_input(
-            "Graba tu nota de salida (30–45 seg, habla natural)",
-            key="live_audio_input",
-        )
-        if audio_val is not None:
-            audio_bytes = audio_val.getvalue()
-            audio_hash = hashlib.sha256(audio_bytes).hexdigest()
-            if st.session_state.get("last_audio_hash") != audio_hash:
-                if not api_key:
-                    st.warning(
-                        "Agrega tu `GEMINI_API_KEY` en el menú lateral para procesar audio real, o activa el modo demo arriba.",
-                        icon=":material/key:",
+    if audio_val is not None:
+        audio_bytes = audio_val.getvalue()
+        audio_hash = hashlib.sha256(audio_bytes).hexdigest()
+        if st.session_state.get("last_audio_hash") != audio_hash:
+            if not api_key:
+                st.warning(
+                    "Agrega tu `GEMINI_API_KEY` en el menú lateral para procesar voz en vivo, o prueba un ejemplo abajo.",
+                    icon=":material/key:",
+                )
+            else:
+                with st.spinner("Estructurando relevo..."):
+                    res = auditor.audit_audio_with_gemini(
+                        audio_bytes, "audio/wav", api_key
                     )
-                else:
-                    with st.spinner("Estructurando relevo..."):
-                        res = auditor.audit_audio_with_gemini(
-                            audio_bytes, "audio/wav", api_key
-                        )
-                        st.session_state["pending_audit"] = res.model_dump()
-                        st.session_state["last_audio_hash"] = audio_hash
-    else:
-        with st.container(border=True):
-            st.caption("Elige un caso simulado de planta:")
-            for idx, (label, sc) in enumerate(auditor.DEMO_SCENARIOS.items()):
-                if st.button(
-                    label,
-                    icon=":material/play_arrow:",
-                    key=f"demo_btn_{idx}",
-                    width="stretch",
-                ):
-                    st.session_state["pending_audit"] = sc["offline_result"].model_dump()
+                    st.session_state["pending_audit"] = res.model_dump()
+                    st.session_state["last_audio_hash"] = audio_hash
 
-    # Audit Preview Card
+    # Discreet 1-tap sample scenarios right below the mic
+    st.caption("O prueba al instante con un audio simulado:")
+    demo_keys = list(auditor.DEMO_SCENARIOS.keys())
+    with st.container(horizontal=True):
+        short_labels = ["Ejemplo: Turno noche", "Ejemplo: PTAR"]
+        for idx, sc_key in enumerate(demo_keys):
+            btn_label = short_labels[idx] if idx < len(short_labels) else sc_key
+            if st.button(
+                btn_label,
+                icon=":material/play_arrow:",
+                key=f"demo_quick_{idx}",
+                width="content",
+            ):
+                st.session_state["pending_audit"] = auditor.DEMO_SCENARIOS[sc_key][
+                    "offline_result"
+                ].model_dump()
+
+    # Editable Audit Preview Card
     if "pending_audit" in st.session_state:
         audit_data = st.session_state["pending_audit"]
         with st.container(border=True):
-            st.subheader("Vista previa del relevo", anchor=False)
-            st.write(audit_data["resumen_ejecutivo"])
+            st.subheader("Revisa antes de entregar", anchor=False)
+            edited_summary = st.text_area(
+                "Estado operativo actual",
+                value=audit_data["resumen_ejecutivo"],
+                height=78,
+            )
 
-            for item in audit_data["novedades"]:
-                if item["es_temporal"]:
-                    badge = ":red-badge[Temporal]"
-                elif item["categoria"] == "falla_abierta":
-                    badge = ":orange-badge[Falla]"
-                else:
-                    badge = ":blue-badge[KPI]"
-                st.markdown(f"**{item['equipo']}** {badge}  \n{item['descripcion']}")
+            st.caption("Novedades detectadas (puedes corregir cualquier celda):")
+            edited_novedades = st.data_editor(
+                audit_data["novedades"],
+                width="stretch",
+                hide_index=True,
+                num_rows="dynamic",
+                alt="Novedades extraídas editables",
+                column_config={
+                    "equipo": st.column_config.TextColumn("Equipo", width="medium"),
+                    "categoria": st.column_config.SelectboxColumn(
+                        "Tipo",
+                        options=["medida_temporal", "falla_abierta", "kpi_desvio", "resuelto"],
+                        width="small",
+                    ),
+                    "descripcion": st.column_config.TextColumn("Detalle", width="large"),
+                    "severidad": st.column_config.SelectboxColumn(
+                        "Riesgo", options=["alta", "media", "baja"], width="small"
+                    ),
+                    "es_temporal": st.column_config.CheckboxColumn("Temporal", width="small"),
+                },
+            )
 
             if audit_data["brechas_detectadas"]:
-                st.caption("Puntos por aclarar antes de cerrar:")
+                st.caption("Puntos por aclarar:")
                 for b in audit_data["brechas_detectadas"]:
                     st.markdown(f"- :orange[:material/help:] {b}")
 
@@ -190,17 +218,22 @@ if mode == ":material/mic: Entregar":
                     type="primary",
                     width="stretch",
                 ):
+                    clean_items = [
+                        row for row in edited_novedades if row.get("equipo") and row.get("descripcion")
+                    ]
                     db.save_shift_and_events(
                         turno=st.session_state["turno_sel"],
                         supervisor_saliente=st.session_state["sup_saliente"],
-                        resumen_ejecutivo=audit_data["resumen_ejecutivo"],
+                        resumen_ejecutivo=edited_summary.strip() or audit_data["resumen_ejecutivo"],
                         transcripcion=audit_data["transcripcion"],
                         brechas_json=json.dumps(
                             audit_data["brechas_detectadas"], ensure_ascii=False
                         ),
-                        novedades=audit_data["novedades"],
+                        novedades=clean_items,
                     )
                     st.session_state.pop("pending_audit", None)
+                    st.session_state["active_mode"] = "recibir"
+                    st.toast("Relevo entregado al tablero", icon=":material/check_circle:")
                     st.rerun()
                 if st.button("Descartar", width="content"):
                     st.session_state.pop("pending_audit", None)
@@ -212,9 +245,13 @@ if mode == ":material/mic: Entregar":
 else:
     if latest_shift and not latest_shift["aceptado_en"]:
         with st.container(border=True):
-            st.caption(
-                f"Relevo entrante · {latest_shift['turno']} ({latest_shift['supervisor_saliente']})"
-            )
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.caption(
+                    f"Relevo entrante · {latest_shift['turno']} ({latest_shift['supervisor_saliente']})"
+                )
+                if latest_shift.get("transcripcion"):
+                    with st.popover("Dictado", icon=":material/subject:"):
+                        st.write(latest_shift["transcripcion"])
             st.write(latest_shift["resumen_ejecutivo"])
             if st.button(
                 "Aceptar relevo",
@@ -225,6 +262,7 @@ else:
                 db.accept_handover(
                     latest_shift["id"], st.session_state["sup_saliente"]
                 )
+                st.toast("Relevo aceptado", icon=":material/verified:")
                 st.rerun()
     elif latest_shift:
         st.caption(
@@ -274,6 +312,7 @@ else:
                         width="stretch",
                     ):
                         db.close_event(ev["id"], st.session_state["sup_saliente"])
+                        st.toast(f"{ev['equipo']} cerrado", icon=":material/check:")
                         st.rerun()
 
     history_exp = st.expander("Historial reciente", expanded=False, on_change="rerun")
