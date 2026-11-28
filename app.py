@@ -10,18 +10,19 @@ from dotenv import load_dotenv
 
 import auditor
 import db
+import exporter
 
 load_dotenv()
 
 st.set_page_config(
     page_title="Relevo de turno",
-    page_icon=":material/mic:",
+    page_icon=":material/precision_manufacturing:",
     layout="centered",
     initial_sidebar_state="collapsed",
 )
 
 db.init_db()
-db.seed_demo_data_if_empty()
+db.seed_defaults_if_empty()
 
 
 def resolve_api_key() -> str:
@@ -44,15 +45,18 @@ def detect_current_shift() -> str:
 # ---------------- SESSION DEFAULTS ----------------
 if "turno_sel" not in st.session_state:
     st.session_state["turno_sel"] = detect_current_shift()
-if "sup_saliente" not in st.session_state:
-    st.session_state["sup_saliente"] = "Ing. Angelo"
 if "active_mode" not in st.session_state:
     st.session_state["active_mode"] = "entregar"
 
 
 # ---------------- SIDEBAR (ADMIN / CONFIG ONLY) ----------------
 with st.sidebar:
-    st.subheader("Ajustes", anchor=False)
+    st.subheader("Infraestructura", anchor=False)
+    if db.is_postgres():
+        st.badge("PostgreSQL (Cloud)", icon=":material/cloud_done:", color="green")
+    else:
+        st.badge("SQLite (Local)", icon=":material/storage:", color="blue")
+
     api_key = resolve_api_key()
     if api_key:
         st.badge("Gemini conectado", icon=":material/check_circle:", color="green")
@@ -69,23 +73,72 @@ with st.sidebar:
         st.session_state["user_api_key"] = manual_key
         api_key = manual_key.strip()
 
-    st.space("small")
-    if st.button(
-        "Reiniciar datos de ejemplo",
-        icon=":material/restart_alt:",
-        width="stretch",
-    ):
-        db.reset_demo_db()
-        for k in ("pending_audit", "last_audio_hash"):
-            st.session_state.pop(k, None)
-        st.toast("Datos de ejemplo reiniciados", icon=":material/restart_alt:")
-        st.rerun()
+    if st.session_state.get("auth_user"):
+        st.space("small")
+        if st.button("Cerrar sesión", icon=":material/logout:", width="stretch"):
+            st.session_state.pop("auth_user", None)
+            st.rerun()
 
-    st.caption("Entorno de demostración con datos simulados (NDA-safe).")
+    if not db.is_postgres():
+        st.space("small")
+        if st.button(
+            "Reiniciar datos demo",
+            icon=":material/restart_alt:",
+            width="stretch",
+        ):
+            db.reset_demo_db()
+            for k in ("pending_audit", "last_audio_hash"):
+                st.session_state.pop(k, None)
+            st.toast("Datos reiniciados", icon=":material/restart_alt:")
+            st.rerun()
 
 
-# ---------------- DATA LOAD ----------------
+# ---------------- PIN ACCESS GATE ----------------
+if "auth_user" not in st.session_state:
+    st.title("Relevo de turno", anchor=False)
+    st.caption("Control operativo por voz, catálogo de equipos y trazabilidad de riesgos.")
+
+    supervisores = db.list_supervisores(only_active=True)
+    sup_names = [s["nombre"] for s in supervisores]
+
+    with st.container(border=True):
+        st.subheader("Acceso de supervisor", anchor=False)
+        selected_name = st.selectbox("Usuario", sup_names)
+        pin_cols = st.columns([2, 1], vertical_alignment="bottom")
+        with pin_cols[0]:
+            pin_input = st.text_input(
+                "PIN de acceso (4 dígitos)",
+                type="password",
+                max_chars=8,
+                placeholder="••••",
+            )
+        with pin_cols[1]:
+            if st.button("Entrar", icon=":material/login:", type="primary", width="stretch"):
+                user = db.verify_supervisor_pin(selected_name, pin_input)
+                if user:
+                    st.session_state["auth_user"] = user
+                    st.rerun()
+                else:
+                    st.error("PIN incorrecto.")
+
+        if not db.is_postgres():
+            st.caption("Demo local — Admin PIN: `1234` · Turno A: `1111` · Turno B: `2222`")
+            if st.button(
+                "Entrar rápido como Demo (Admin)",
+                icon=":material/bolt:",
+                width="stretch",
+            ):
+                user = db.verify_supervisor_pin("Ing. Angelo (Admin)", "1234")
+                if user:
+                    st.session_state["auth_user"] = user
+                    st.rerun()
+    st.stop()
+
+
+# ---------------- AUTHENTICATED APP ----------------
+auth_user = st.session_state["auth_user"]
 api_key = resolve_api_key()
+catalog = db.list_equipos(only_active=True)
 open_events = db.get_open_events()
 chronic_alerts = db.get_chronic_alerts(min_occurrences=2)
 latest_shift = db.get_latest_shift()
@@ -95,33 +148,34 @@ open_count = len(open_events)
 # ---------------- COMPACT HEADER ----------------
 with st.container(horizontal=True, vertical_alignment="center"):
     st.title("Relevo de turno", anchor=False)
-    with st.popover("", icon=":material/tune:", help="Cambiar turno o supervisor"):
+    with st.popover("", icon=":material/tune:", help="Cambiar turno"):
         st.session_state["turno_sel"] = st.selectbox(
-            "Turno",
+            "Turno actual",
             ["Día (06:00 - 18:00)", "Noche (18:00 - 06:00)"],
             index=0 if "Día" in st.session_state["turno_sel"] else 1,
         )
-        st.session_state["sup_saliente"] = st.text_input(
-            "Supervisor", value=st.session_state["sup_saliente"]
-        )
 
-st.caption(f"{st.session_state['turno_sel']} · {st.session_state['sup_saliente']}")
+st.caption(
+    f"{st.session_state['turno_sel']} · {auth_user['nombre']} ({auth_user['rol']})"
+)
 
 
-# ---------------- PRIMARY MODE SWITCH (STABLE KEYS) ----------------
+# ---------------- PRIMARY MODE SWITCH ----------------
 def format_mode(option: str) -> str:
     if option == "entregar":
         return ":material/mic: Entregar"
-    return (
-        f":material/inbox: Recibir ({open_count})"
-        if open_count > 0
-        else ":material/inbox: Recibir"
-    )
+    if option == "recibir":
+        return (
+            f":material/inbox: Recibir ({open_count})"
+            if open_count > 0
+            else ":material/inbox: Recibir"
+        )
+    return ":material/analytics: Gestión"
 
 
 mode = st.segmented_control(
-    "Modo de relevo",
-    options=["entregar", "recibir"],
+    "Modo operativo",
+    options=["entregar", "recibir", "gestion"],
     format_func=format_mode,
     key="active_mode",
     width="stretch",
@@ -130,8 +184,9 @@ mode = st.segmented_control(
 
 st.space("small")
 
+
 # ==============================================================================
-# MODE 1: ENTREGAR TURNO (VOICE FIRST + INSTANT 1-TAP EXAMPLES + EDITABLE PREVIEW)
+# MODE 1: ENTREGAR TURNO
 # ==============================================================================
 if mode == "entregar":
     audio_val = st.audio_input(
@@ -148,14 +203,13 @@ if mode == "entregar":
                     icon=":material/key:",
                 )
             else:
-                with st.spinner("Estructurando relevo..."):
+                with st.spinner("Mapeando equipos y auditando riesgos..."):
                     res = auditor.audit_audio_with_gemini(
-                        audio_bytes, "audio/wav", api_key
+                        audio_bytes, "audio/wav", api_key, catalog=catalog
                     )
                     st.session_state["pending_audit"] = res.model_dump()
                     st.session_state["last_audio_hash"] = audio_hash
 
-    # Discreet 1-tap sample scenarios right below the mic
     st.caption("O prueba al instante con un audio simulado:")
     demo_keys = list(auditor.DEMO_SCENARIOS.keys())
     with st.container(horizontal=True):
@@ -172,7 +226,6 @@ if mode == "entregar":
                     "offline_result"
                 ].model_dump()
 
-    # Editable Audit Preview Card
     if "pending_audit" in st.session_state:
         audit_data = st.session_state["pending_audit"]
         with st.container(border=True):
@@ -183,7 +236,8 @@ if mode == "entregar":
                 height=78,
             )
 
-            st.caption("Novedades detectadas (puedes corregir cualquier celda):")
+            st.caption("Novedades mapeadas al catálogo (puedes corregir cualquier celda):")
+            eq_codes = [""] + [e["codigo"] for e in catalog]
             edited_novedades = st.data_editor(
                 audit_data["novedades"],
                 width="stretch",
@@ -191,17 +245,27 @@ if mode == "entregar":
                 num_rows="dynamic",
                 alt="Novedades extraídas editables",
                 column_config={
+                    "equipo_codigo": st.column_config.SelectboxColumn(
+                        "Código", options=eq_codes, width="small"
+                    ),
                     "equipo": st.column_config.TextColumn("Equipo", width="medium"),
                     "categoria": st.column_config.SelectboxColumn(
                         "Tipo",
-                        options=["medida_temporal", "falla_abierta", "kpi_desvio", "resuelto"],
+                        options=[
+                            "medida_temporal",
+                            "falla_abierta",
+                            "kpi_desvio",
+                            "resuelto",
+                        ],
                         width="small",
                     ),
                     "descripcion": st.column_config.TextColumn("Detalle", width="large"),
                     "severidad": st.column_config.SelectboxColumn(
                         "Riesgo", options=["alta", "media", "baja"], width="small"
                     ),
-                    "es_temporal": st.column_config.CheckboxColumn("Temporal", width="small"),
+                    "es_temporal": st.column_config.CheckboxColumn(
+                        "Temporal", width="small"
+                    ),
                 },
             )
 
@@ -219,12 +283,15 @@ if mode == "entregar":
                     width="stretch",
                 ):
                     clean_items = [
-                        row for row in edited_novedades if row.get("equipo") and row.get("descripcion")
+                        row
+                        for row in edited_novedades
+                        if row.get("equipo") and row.get("descripcion")
                     ]
                     db.save_shift_and_events(
                         turno=st.session_state["turno_sel"],
-                        supervisor_saliente=st.session_state["sup_saliente"],
-                        resumen_ejecutivo=edited_summary.strip() or audit_data["resumen_ejecutivo"],
+                        supervisor_saliente=auth_user["nombre"],
+                        resumen_ejecutivo=edited_summary.strip()
+                        or audit_data["resumen_ejecutivo"],
                         transcripcion=audit_data["transcripcion"],
                         brechas_json=json.dumps(
                             audit_data["brechas_detectadas"], ensure_ascii=False
@@ -239,10 +306,11 @@ if mode == "entregar":
                     st.session_state.pop("pending_audit", None)
                     st.rerun()
 
+
 # ==============================================================================
-# MODE 2: RECIBIR TURNO (INHERITED RISKS + SIGN-OFF + HISTORY)
+# MODE 2: RECIBIR TURNO
 # ==============================================================================
-else:
+elif mode == "recibir":
     if latest_shift and not latest_shift["aceptado_en"]:
         with st.container(border=True):
             with st.container(horizontal=True, vertical_alignment="center"):
@@ -259,9 +327,7 @@ else:
                 type="primary",
                 width="stretch",
             ):
-                db.accept_handover(
-                    latest_shift["id"], st.session_state["sup_saliente"]
-                )
+                db.accept_handover(latest_shift["id"], auth_user["nombre"])
                 st.toast("Relevo aceptado", icon=":material/verified:")
                 st.rerun()
     elif latest_shift:
@@ -271,9 +337,10 @@ else:
 
     if chronic_alerts:
         for al in chronic_alerts:
+            code_prefix = f"[{al['equipo_codigo']}] " if al.get("equipo_codigo") else ""
             st.warning(
                 f"Falla repetida en **{al['turnos_distintos']} turnos** ({al['total_reportes']} reportes). Requiere análisis causa raíz.",
-                title=f"Recurrencia: {al['equipo']}",
+                title=f"Recurrencia: {code_prefix}{al['equipo']}",
                 icon=":material/repeat:",
             )
 
@@ -301,7 +368,8 @@ else:
                         if ev["turnos_arrastrados"] > 0
                         else "Turno reciente"
                     )
-                    st.markdown(f"**{ev['equipo']}** {badge}")
+                    code_txt = f"`{ev['equipo_codigo']}` " if ev.get("equipo_codigo") else ""
+                    st.markdown(f"{code_txt}**{ev['equipo']}** {badge}")
                     st.write(ev["descripcion"])
                     st.caption(f"{rollover} · {ev['supervisor_saliente']}")
                 with c_act:
@@ -311,25 +379,124 @@ else:
                         key=f"close_{ev['id']}",
                         width="stretch",
                     ):
-                        db.close_event(ev["id"], st.session_state["sup_saliente"])
+                        db.close_event(ev["id"], auth_user["nombre"])
                         st.toast(f"{ev['equipo']} cerrado", icon=":material/check:")
                         st.rerun()
 
-    history_exp = st.expander("Historial reciente", expanded=False, on_change="rerun")
-    if history_exp.open:
-        shifts = db.get_recent_shifts(limit=10)
+
+# ==============================================================================
+# MODE 3: GESTIÓN, EXPORTACIÓN EXCEL & CATÁLOGO REAL
+# ==============================================================================
+else:
+    all_shifts = db.get_recent_shifts(limit=50)
+    all_events = db.get_all_events(limit=200)
+    accepted_count = sum(1 for s in all_shifts if s.get("aceptado_en"))
+    pct_accepted = round((accepted_count / len(all_shifts)) * 100) if all_shifts else 0
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Relevos registrados", len(all_shifts), border=True, height="stretch")
+    m2.metric("Relevos aceptados", f"{pct_accepted}%", border=True, height="stretch")
+    m3.metric("Equipos en catálogo", len(catalog), border=True, height="stretch")
+
+    st.space("small")
+    excel_bytes = exporter.build_excel_report(all_shifts, all_events, chronic_alerts)
+    st.download_button(
+        "Descargar reporte de auditoría (.xlsx)",
+        data=excel_bytes,
+        file_name=f"relevo_turnos_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        icon=":material/download:",
+        type="primary",
+        width="stretch",
+    )
+
+    tab_hist, tab_cat, tab_users = st.tabs(
+        ["Historial", "Catálogo de equipos", "Supervisores (PIN)"]
+    )
+
+    with tab_hist:
         st.dataframe(
             [
                 {
                     "Fecha": s["fecha"],
                     "Turno": s["turno"],
                     "Saliente": s["supervisor_saliente"],
-                    "Estado": s["aceptado_en"] or "Pendiente",
+                    "Entrante": s["supervisor_entrante"] or "Pendiente",
+                    "Aceptado": s["aceptado_en"] or "—",
                     "Resumen": s["resumen_ejecutivo"],
                 }
-                for s in shifts
+                for s in all_shifts
             ],
             width="stretch",
             hide_index=True,
-            alt="Historial reciente de relevos de turno",
+            alt="Historial de relevos de turno",
         )
+
+    with tab_cat:
+        st.caption(
+            "La IA mapea automáticamente los audios contra estos códigos oficiales para evitar duplicados."
+        )
+        st.dataframe(
+            [
+                {
+                    "Código": e["codigo"],
+                    "Equipo": e["nombre"],
+                    "Área": e["area"],
+                }
+                for e in catalog
+            ],
+            width="stretch",
+            hide_index=True,
+            alt="Catálogo oficial de equipos de planta",
+        )
+        with st.form("add_equipo_form", clear_on_submit=True):
+            st.markdown("**Agregar equipo al catálogo**")
+            f1, f2, f3 = st.columns([1, 1.8, 1.2])
+            new_cod = f1.text_input("Código", placeholder="EMP-ETI-01")
+            new_nom = f2.text_input("Nombre", placeholder="Etiquetadora Línea 1")
+            new_area = f3.text_input("Área", placeholder="Empaque")
+            if st.form_submit_button("Guardar equipo", icon=":material/add:"):
+                if new_cod.strip() and new_nom.strip() and new_area.strip():
+                    try:
+                        db.add_equipo(new_cod, new_nom, new_area)
+                        st.toast("Equipo agregado al catálogo", icon=":material/check:")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"No se pudo guardar: {exc}")
+                else:
+                    st.warning("Completa código, nombre y área.")
+
+    with tab_users:
+        sups = db.list_supervisores(only_active=False)
+        st.dataframe(
+            [
+                {
+                    "Nombre": u["nombre"],
+                    "Rol": u["rol"],
+                    "Estado": "Activo" if u["activo"] else "Inactivo",
+                }
+                for u in sups
+            ],
+            width="stretch",
+            hide_index=True,
+            alt="Supervisores autorizados",
+        )
+        if auth_user["rol"] == "admin":
+            with st.form("add_sup_form", clear_on_submit=True):
+                st.markdown("**Registrar nuevo supervisor**")
+                u1, u2, u3 = st.columns([1.8, 1, 1])
+                new_sup = u1.text_input("Nombre", placeholder="Ing. María López")
+                new_pin = u2.text_input("PIN", type="password", placeholder="4567")
+                new_rol = u3.selectbox("Rol", ["supervisor", "admin"])
+                if st.form_submit_button("Crear acceso", icon=":material/person_add:"):
+                    if new_sup.strip() and len(new_pin.strip()) >= 4:
+                        try:
+                            db.add_supervisor(new_sup, new_pin, new_rol)
+                            st.toast("Supervisor creado", icon=":material/check:")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Error al crear: {exc}")
+                    else:
+                        st.warning("Ingresa nombre y un PIN de al menos 4 dígitos.")
+        else:
+            st.caption("Solo un usuario con rol `admin` puede crear nuevos accesos.")
