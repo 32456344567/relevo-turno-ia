@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
-from typing import Literal
+from typing import Any, Literal
+from urllib.request import Request, urlopen
 
 from google import genai
 from google.genai import types
@@ -15,6 +17,9 @@ class NovedadExtraida(BaseModel):
     )
     equipo: str = Field(
         description="Nombre estandarizado del equipo o área (usa el nombre oficial del catálogo cuando exista)."
+    )
+    area_responsable: Literal["Mantenimiento", "Calidad", "Operación"] = Field(
+        description="Área encargada de resolver o dar seguimiento: Mantenimiento (avería/sensor), Calidad (lote/parámetro), Operación (ajuste de línea)."
     )
     categoria: Literal["medida_temporal", "falla_abierta", "kpi_desvio", "resuelto"] = Field(
         description=(
@@ -62,14 +67,15 @@ def build_system_prompt(catalog: list[dict] | None = None) -> str:
 
     return f"""
 Eres un Auditor Senior de Cambio de Turno Industrial.
-Tu trabajo NO es hacer un resumen cronológico bonito, sino evitar accidentes, paradas repetitivas y pérdidas de calidad al cambiar de turno.
+Tu trabajo NO es hacer un resumen cronológico bonito, sino enrutar acciones reales (Órdenes de Trabajo) y evitar paradas repetitivas al cambiar de turno.
 {catalog_block}
 Reglas estrictas de auditoría:
 1. Ignora la narrativa cronológica ("primero pasó X, luego fui a comer..."). Extrae únicamente ESTADO ACTUAL Y ACCIONABLE.
 2. Caza MEDIDAS TEMPORALES ocultas: frases como "lo dejé en manual", "le subimos un poco la temperatura para que aguante", "quedó puenteado", "ahí está trabajando pero con ruido" DEBEN clasificarse como `medida_temporal` con `es_temporal=True` y `severidad="alta"`.
-3. Si el audio menciona un equipo del CATÁLOGO OFICIAL, asigna exactamente su `equipo_codigo` y `equipo`.
-4. Detecta BRECHAS DE INFORMACIÓN: si el supervisor dice algo vago ("la selladora quedó medio rara", "el pH estuvo bajo en la madrugada") sin aclarar cómo quedó al final del turno, anótalo en `brechas_detectadas` como pregunta concreta para el turno entrante.
-5. Responde siempre en español técnico claro.
+3. Asigna `area_responsable`: Mantenimiento (equipos/sensores/mecánica), Calidad (lotes/especificaciones/pH descarga) u Operación (ritmo/merma/ajuste).
+4. Si el audio menciona un equipo del CATÁLOGO OFICIAL, asigna exactamente su `equipo_codigo` y `equipo`.
+5. Detecta BRECHAS DE INFORMACIÓN: si el supervisor dice algo vago ("la selladora quedó medio rara") sin aclarar cómo quedó, anótalo en `brechas_detectadas`.
+6. Responde siempre en español técnico claro.
 """
 
 
@@ -99,6 +105,7 @@ DEMO_SCENARIOS: dict[str, dict] = {
                 NovedadExtraida(
                     equipo_codigo="PTAR-BOM-02",
                     equipo="Bomba Dosificadora P-02",
+                    area_responsable="Mantenimiento",
                     categoria="medida_temporal",
                     descripcion="Operando en MODO MANUAL al 65% por alarma de bajo caudal; sin reparación definitiva.",
                     severidad="alta",
@@ -107,6 +114,7 @@ DEMO_SCENARIOS: dict[str, dict] = {
                 NovedadExtraida(
                     equipo_codigo="EMP-SEL-02",
                     equipo="Selladora Vertical L2",
+                    area_responsable="Mantenimiento",
                     categoria="falla_abierta",
                     descripcion="Dos atascos nuevos en mordaza durante madrugada; operó tras limpieza pero con comportamiento irregular.",
                     severidad="media",
@@ -115,6 +123,7 @@ DEMO_SCENARIOS: dict[str, dict] = {
                 NovedadExtraida(
                     equipo_codigo="EMP-LIN-02",
                     equipo="Línea de Empaque 2",
+                    area_responsable="Operación",
                     categoria="kpi_desvio",
                     descripcion="Merma de empaque cerró en 3.8% (meta: 2.5%, desvío de +1.3 pp).",
                     severidad="media",
@@ -150,6 +159,7 @@ DEMO_SCENARIOS: dict[str, dict] = {
                 NovedadExtraida(
                     equipo_codigo="PTAR-SOP-02",
                     equipo="Soplador de Respaldo B-02",
+                    area_responsable="Operación",
                     categoria="medida_temporal",
                     descripcion="Encendido en MODO MANUAL para compensar caída de OD a 0.9 mg/L en reactor.",
                     severidad="alta",
@@ -158,6 +168,7 @@ DEMO_SCENARIOS: dict[str, dict] = {
                 NovedadExtraida(
                     equipo_codigo="PTAR-EFL-01",
                     equipo="Efluente Final PTAR",
+                    area_responsable="Calidad",
                     categoria="kpi_desvio",
                     descripcion="pH de salida oscilando en 8.7 (cerca del límite permisible); vigilar neutralización.",
                     severidad="alta",
@@ -218,12 +229,70 @@ def audit_audio_with_gemini(
     return _call_gemini(contents, api_key, catalog=catalog)
 
 
-def audit_text_with_gemini(
-    transcript: str,
-    api_key: str,
-    catalog: list[dict] | None = None,
-) -> RelevoAuditResult:
-    contents = [
-        f"Transcripción del audio de cambio de turno:\n\n{transcript}\n\nRealiza la auditoría estructurada."
+def ask_tribal_copilot(
+    question: str,
+    history_rows: list[dict[str, Any]],
+    api_key: str = "",
+) -> str:
+    """Answer technician/supervisor questions using real equipment history from DB."""
+    if not history_rows:
+        return "No hay registros históricos todavía para este equipo."
+
+    context_lines = [
+        f"- [{r.get('fecha')} | {r.get('turno')} | {r.get('ticket_codigo') or 'Sin OT'} | {r.get('estado')}] "
+        f"{r.get('descripcion')} (Reportó: {r.get('supervisor_saliente')})"
+        for r in history_rows
     ]
-    return _call_gemini(contents, api_key, catalog=catalog)
+    context_text = "\n".join(context_lines)
+
+    if not api_key:
+        return (
+            "**Historial registrado (modo sin API):**\n"
+            + context_text
+        )
+
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        f"Historial real del equipo en planta:\n{context_text}\n\n"
+        f"Pregunta del supervisor entrante: {question}\n"
+        "Responde de forma directa, técnica y concisa en español basándote SOLO en el historial."
+    )
+    for model_name in [os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), "gemini-3.6-flash", "gemini-3.5-flash"]:
+        try:
+            resp = client.models.generate_content(model=model_name, contents=prompt)
+            return resp.text
+        except Exception:
+            continue
+    return "**Historial registrado:**\n" + context_text
+
+
+def send_webhook_alert(
+    webhook_url: str,
+    turno: str,
+    supervisor: str,
+    resumen: str,
+    ots: list[str],
+    novedades: list[dict[str, Any]],
+) -> bool:
+    """Send structured handover & OT payload to an external Webhook (Slack/Teams/n8n)."""
+    if not webhook_url.strip():
+        return False
+    payload = {
+        "text": f"Relevo {turno} ({supervisor}): {resumen} | OTs: {', '.join(ots) or 'Ninguna'}",
+        "turno": turno,
+        "supervisor": supervisor,
+        "resumen": resumen,
+        "ordenes_trabajo": ots,
+        "novedades": novedades,
+    }
+    req = Request(
+        webhook_url.strip(),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=5) as resp:  # noqa: S310
+            return 200 <= resp.status < 300
+    except Exception:
+        return False

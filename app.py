@@ -25,16 +25,17 @@ db.init_db()
 db.seed_defaults_if_empty()
 
 
-def resolve_api_key() -> str:
-    """Read API key from session, Streamlit secrets, or environment."""
-    if st.session_state.get("user_api_key"):
-        return st.session_state["user_api_key"].strip()
+def resolve_secret(name: str) -> str:
+    """Read secret from session, Streamlit secrets, or environment."""
+    session_val = st.session_state.get(f"secret_{name}")
+    if session_val:
+        return str(session_val).strip()
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            return str(st.secrets["GEMINI_API_KEY"]).strip()
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
     except Exception:
         pass
-    return os.getenv("GEMINI_API_KEY", "").strip()
+    return os.getenv(name, "").strip()
 
 
 def detect_current_shift() -> str:
@@ -42,14 +43,20 @@ def detect_current_shift() -> str:
     return "Día (06:00 - 18:00)" if 6 <= hour < 18 else "Noche (18:00 - 06:00)"
 
 
-# ---------------- SESSION DEFAULTS ----------------
+# ---------------- SESSION DEFAULTS (ZERO LOGIN WALL) ----------------
 if "turno_sel" not in st.session_state:
     st.session_state["turno_sel"] = detect_current_shift()
 if "active_mode" not in st.session_state:
     st.session_state["active_mode"] = "entregar"
+if "auth_user" not in st.session_state:
+    st.session_state["auth_user"] = {
+        "id": 1,
+        "nombre": "Ing. Angelo (Turno)",
+        "rol": "admin",
+    }
 
 
-# ---------------- SIDEBAR (ADMIN / CONFIG ONLY) ----------------
+# ---------------- SIDEBAR (INFRA, WEBHOOK & OPTIONAL PIN SWITCH) ----------------
 with st.sidebar:
     st.subheader("Infraestructura", anchor=False)
     if db.is_postgres():
@@ -57,7 +64,7 @@ with st.sidebar:
     else:
         st.badge("SQLite (Local)", icon=":material/storage:", color="blue")
 
-    api_key = resolve_api_key()
+    api_key = resolve_secret("GEMINI_API_KEY")
     if api_key:
         st.badge("Gemini conectado", icon=":material/check_circle:", color="green")
     else:
@@ -70,14 +77,30 @@ with st.sidebar:
         help="Opcional en sesión. En Streamlit Cloud se guarda en Secrets.",
     )
     if manual_key:
-        st.session_state["user_api_key"] = manual_key
+        st.session_state["secret_GEMINI_API_KEY"] = manual_key
         api_key = manual_key.strip()
 
-    if st.session_state.get("auth_user"):
-        st.space("small")
-        if st.button("Cerrar sesión", icon=":material/logout:", width="stretch"):
-            st.session_state.pop("auth_user", None)
+    webhook_input = st.text_input(
+        "Webhook alertas (Slack / n8n / Teams)",
+        value=resolve_secret("ALERT_WEBHOOK_URL"),
+        placeholder="https://hooks.slack.com/...",
+    )
+    if webhook_input:
+        st.session_state["secret_ALERT_WEBHOOK_URL"] = webhook_input
+
+    st.space("small")
+    st.subheader("Cambiar supervisor (PIN)", anchor=False)
+    sups = db.list_supervisores(only_active=True)
+    sel_sup = st.selectbox("Usuario", [s["nombre"] for s in sups], key="sb_sup")
+    pin_in = st.text_input("PIN", type="password", placeholder="••••", key="sb_pin")
+    if st.button("Validar PIN", icon=":material/login:", width="stretch"):
+        verified = db.verify_supervisor_pin(sel_sup, pin_in)
+        if verified:
+            st.session_state["auth_user"] = verified
+            st.toast(f"Sesión: {verified['nombre']}", icon=":material/verified:")
             st.rerun()
+        else:
+            st.error("PIN incorrecto.")
 
     if not db.is_postgres():
         st.space("small")
@@ -87,57 +110,16 @@ with st.sidebar:
             width="stretch",
         ):
             db.reset_demo_db()
-            for k in ("pending_audit", "last_audio_hash"):
+            for k in ("pending_audit", "last_audio_hash", "copilot_answer"):
                 st.session_state.pop(k, None)
             st.toast("Datos reiniciados", icon=":material/restart_alt:")
             st.rerun()
 
 
-# ---------------- PIN ACCESS GATE ----------------
-if "auth_user" not in st.session_state:
-    st.title("Relevo de turno", anchor=False)
-    st.caption("Control operativo por voz, catálogo de equipos y trazabilidad de riesgos.")
-
-    supervisores = db.list_supervisores(only_active=True)
-    sup_names = [s["nombre"] for s in supervisores]
-
-    with st.container(border=True):
-        st.subheader("Acceso de supervisor", anchor=False)
-        selected_name = st.selectbox("Usuario", sup_names)
-        pin_cols = st.columns([2, 1], vertical_alignment="bottom")
-        with pin_cols[0]:
-            pin_input = st.text_input(
-                "PIN de acceso (4 dígitos)",
-                type="password",
-                max_chars=8,
-                placeholder="••••",
-            )
-        with pin_cols[1]:
-            if st.button("Entrar", icon=":material/login:", type="primary", width="stretch"):
-                user = db.verify_supervisor_pin(selected_name, pin_input)
-                if user:
-                    st.session_state["auth_user"] = user
-                    st.rerun()
-                else:
-                    st.error("PIN incorrecto.")
-
-        if not db.is_postgres():
-            st.caption("Demo local — Admin PIN: `1234` · Turno A: `1111` · Turno B: `2222`")
-            if st.button(
-                "Entrar rápido como Demo (Admin)",
-                icon=":material/bolt:",
-                width="stretch",
-            ):
-                user = db.verify_supervisor_pin("Ing. Angelo (Admin)", "1234")
-                if user:
-                    st.session_state["auth_user"] = user
-                    st.rerun()
-    st.stop()
-
-
-# ---------------- AUTHENTICATED APP ----------------
+# ---------------- DATA LOAD ----------------
 auth_user = st.session_state["auth_user"]
-api_key = resolve_api_key()
+api_key = resolve_secret("GEMINI_API_KEY")
+webhook_url = resolve_secret("ALERT_WEBHOOK_URL")
 catalog = db.list_equipos(only_active=True)
 open_events = db.get_open_events()
 chronic_alerts = db.get_chronic_alerts(min_occurrences=2)
@@ -155,9 +137,7 @@ with st.container(horizontal=True, vertical_alignment="center"):
             index=0 if "Día" in st.session_state["turno_sel"] else 1,
         )
 
-st.caption(
-    f"{st.session_state['turno_sel']} · {auth_user['nombre']} ({auth_user['rol']})"
-)
+st.caption(f"{st.session_state['turno_sel']} · {auth_user['nombre']}")
 
 
 # ---------------- PRIMARY MODE SWITCH ----------------
@@ -166,9 +146,9 @@ def format_mode(option: str) -> str:
         return ":material/mic: Entregar"
     if option == "recibir":
         return (
-            f":material/inbox: Recibir ({open_count})"
+            f":material/inbox: OTs y Recibir ({open_count})"
             if open_count > 0
-            else ":material/inbox: Recibir"
+            else ":material/inbox: OTs y Recibir"
         )
     return ":material/analytics: Gestión"
 
@@ -186,7 +166,7 @@ st.space("small")
 
 
 # ==============================================================================
-# MODE 1: ENTREGAR TURNO
+# MODE 1: ENTREGAR TURNO (VOICE -> AUTO OT ROUTING)
 # ==============================================================================
 if mode == "entregar":
     audio_val = st.audio_input(
@@ -203,7 +183,7 @@ if mode == "entregar":
                     icon=":material/key:",
                 )
             else:
-                with st.spinner("Mapeando equipos y auditando riesgos..."):
+                with st.spinner("Mapeando equipos y generando OTs..."):
                     res = auditor.audit_audio_with_gemini(
                         audio_bytes, "audio/wav", api_key, catalog=catalog
                     )
@@ -229,26 +209,31 @@ if mode == "entregar":
     if "pending_audit" in st.session_state:
         audit_data = st.session_state["pending_audit"]
         with st.container(border=True):
-            st.subheader("Revisa antes de entregar", anchor=False)
+            st.subheader("Órdenes y relevo listos para confirmar", anchor=False)
             edited_summary = st.text_area(
                 "Estado operativo actual",
                 value=audit_data["resumen_ejecutivo"],
                 height=78,
             )
 
-            st.caption("Novedades mapeadas al catálogo (puedes corregir cualquier celda):")
+            st.caption("Acciones enrutadas al catálogo (puedes editar cualquier celda):")
             eq_codes = [""] + [e["codigo"] for e in catalog]
             edited_novedades = st.data_editor(
                 audit_data["novedades"],
                 width="stretch",
                 hide_index=True,
                 num_rows="dynamic",
-                alt="Novedades extraídas editables",
+                alt="Novedades y OTs editables",
                 column_config={
                     "equipo_codigo": st.column_config.SelectboxColumn(
                         "Código", options=eq_codes, width="small"
                     ),
                     "equipo": st.column_config.TextColumn("Equipo", width="medium"),
+                    "area_responsable": st.column_config.SelectboxColumn(
+                        "Área",
+                        options=["Mantenimiento", "Calidad", "Operación"],
+                        width="small",
+                    ),
                     "categoria": st.column_config.SelectboxColumn(
                         "Tipo",
                         options=[
@@ -277,7 +262,7 @@ if mode == "entregar":
             st.space("small")
             with st.container(horizontal=True):
                 if st.button(
-                    "Confirmar entrega",
+                    "Confirmar y generar OTs",
                     icon=":material/send:",
                     type="primary",
                     width="stretch",
@@ -287,20 +272,37 @@ if mode == "entregar":
                         for row in edited_novedades
                         if row.get("equipo") and row.get("descripcion")
                     ]
-                    db.save_shift_and_events(
+                    final_summary = (
+                        edited_summary.strip() or audit_data["resumen_ejecutivo"]
+                    )
+                    _, created_ots = db.save_shift_and_events(
                         turno=st.session_state["turno_sel"],
                         supervisor_saliente=auth_user["nombre"],
-                        resumen_ejecutivo=edited_summary.strip()
-                        or audit_data["resumen_ejecutivo"],
+                        resumen_ejecutivo=final_summary,
                         transcripcion=audit_data["transcripcion"],
                         brechas_json=json.dumps(
                             audit_data["brechas_detectadas"], ensure_ascii=False
                         ),
                         novedades=clean_items,
                     )
+                    if webhook_url:
+                        auditor.send_webhook_alert(
+                            webhook_url,
+                            st.session_state["turno_sel"],
+                            auth_user["nombre"],
+                            final_summary,
+                            created_ots,
+                            clean_items,
+                        )
                     st.session_state.pop("pending_audit", None)
                     st.session_state["active_mode"] = "recibir"
-                    st.toast("Relevo entregado al tablero", icon=":material/check_circle:")
+                    ot_msg = (
+                        f" · {', '.join(created_ots)}" if created_ots else ""
+                    )
+                    st.toast(
+                        f"Relevo entregado{ot_msg}",
+                        icon=":material/check_circle:",
+                    )
                     st.rerun()
                 if st.button("Descartar", width="content"):
                     st.session_state.pop("pending_audit", None)
@@ -308,7 +310,7 @@ if mode == "entregar":
 
 
 # ==============================================================================
-# MODE 2: RECIBIR TURNO
+# MODE 2: RECIBIR TURNO, ÓRDENES DE TRABAJO Y CONOCIMIENTO TRIBAL
 # ==============================================================================
 elif mode == "recibir":
     if latest_shift and not latest_shift["aceptado_en"]:
@@ -344,13 +346,52 @@ elif mode == "recibir":
                 icon=":material/repeat:",
             )
 
-    if not open_events:
-        st.success(
-            "No hay medidas temporales ni fallas abiertas.",
-            icon=":material/check_circle:",
+    # Tribal Knowledge Copilot
+    copilot_exp = st.expander(
+        "Consultar conocimiento tribal por equipo",
+        icon=":material/psychology:",
+        expanded=False,
+        on_change="rerun",
+    )
+    if copilot_exp.open:
+        eq_options = [f"{e['codigo']} — {e['nombre']}" for e in catalog]
+        sel_eq_label = st.selectbox("Equipo", eq_options, key="copilot_eq")
+        sel_eq_code = sel_eq_label.split(" — ")[0]
+        q_col1, q_col2 = st.columns([3, 1], vertical_alignment="bottom")
+        with q_col1:
+            q_text = st.text_input(
+                "Pregunta al historial del equipo",
+                value="¿Qué fallas tuvo recientemente y cómo se solucionaron?",
+                key="copilot_q",
+            )
+        with q_col2:
+            if st.button("Consultar", icon=":material/search:", type="primary", width="stretch"):
+                hist = db.get_equipment_history(sel_eq_code)
+                with st.spinner("Consultando historial..."):
+                    st.session_state["copilot_answer"] = auditor.ask_tribal_copilot(
+                        q_text, hist, api_key=api_key
+                    )
+        if st.session_state.get("copilot_answer"):
+            st.info(st.session_state["copilot_answer"], icon=":material/history_edu:")
+
+    # Area filter for open work orders / events
+    if open_events:
+        area_filter = st.pills(
+            "Filtrar por área",
+            options=["Todas", "Mantenimiento", "Calidad", "Operación"],
+            default="Todas",
+            label_visibility="collapsed",
         )
-    else:
-        for ev in open_events:
+        filtered = [
+            e
+            for e in open_events
+            if not area_filter
+            or area_filter == "Todas"
+            or e.get("area_responsable") == area_filter
+        ]
+        if not filtered:
+            st.caption("Sin pendientes abiertos para esta área.")
+        for ev in filtered:
             with st.container(border=True):
                 c_txt, c_act = st.columns([3.4, 1], vertical_alignment="center")
                 with c_txt:
@@ -363,13 +404,17 @@ elif mode == "recibir":
                             else ":orange-badge[Falla]"
                         )
                     )
+                    ot_txt = f"`{ev['ticket_codigo']}` " if ev.get("ticket_codigo") else ""
+                    code_txt = f"`{ev['equipo_codigo']}` " if ev.get("equipo_codigo") else ""
+                    area_txt = ev.get("area_responsable") or "Operación"
                     rollover = (
                         f"Arrastrado {ev['turnos_arrastrados']} turno(s)"
                         if ev["turnos_arrastrados"] > 0
                         else "Turno reciente"
                     )
-                    code_txt = f"`{ev['equipo_codigo']}` " if ev.get("equipo_codigo") else ""
-                    st.markdown(f"{code_txt}**{ev['equipo']}** {badge}")
+                    st.markdown(
+                        f"{ot_txt}{code_txt}**{ev['equipo']}** {badge} :gray-badge[{area_txt}]"
+                    )
                     st.write(ev["descripcion"])
                     st.caption(f"{rollover} · {ev['supervisor_saliente']}")
                 with c_act:
@@ -382,6 +427,11 @@ elif mode == "recibir":
                         db.close_event(ev["id"], auth_user["nombre"])
                         st.toast(f"{ev['equipo']} cerrado", icon=":material/check:")
                         st.rerun()
+    else:
+        st.success(
+            "No hay órdenes ni medidas temporales abiertas.",
+            icon=":material/check_circle:",
+        )
 
 
 # ==============================================================================

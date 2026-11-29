@@ -18,15 +18,15 @@ def build_excel_report(
     header_fill = PatternFill(start_color="0F62FE", end_color="0F62FE", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True)
 
-    # Sheet 1: Novedades y Riesgos
     ws_ev = wb.active
-    ws_ev.title = "Novedades_y_Riesgos"
+    ws_ev.title = "Novedades_y_OTs"
     ev_headers = [
-        "ID",
+        "Ticket OT",
         "Fecha",
         "Turno",
         "Código Equipo",
         "Equipo",
+        "Área Responsable",
         "Categoría",
         "Severidad",
         "Temporal",
@@ -45,11 +45,12 @@ def build_excel_report(
     for e in events:
         ws_ev.append(
             [
-                e.get("id"),
+                e.get("ticket_codigo") or "",
                 e.get("fecha"),
                 e.get("turno"),
                 e.get("equipo_codigo") or "",
                 e.get("equipo"),
+                e.get("area_responsable") or "Operación",
                 e.get("categoria"),
                 e.get("severidad"),
                 "SÍ" if e.get("es_temporal") else "NO",
@@ -62,7 +63,6 @@ def build_excel_report(
             ]
         )
 
-    # Sheet 2: Resumen Turnos
     ws_sh = wb.create_sheet("Resumen_Turnos")
     sh_headers = [
         "ID",
@@ -91,7 +91,6 @@ def build_excel_report(
             ]
         )
 
-    # Sheet 3: Fallas Crónicas
     ws_ch = wb.create_sheet("Fallas_Cronicas")
     ch_headers = ["Código", "Equipo", "Turnos Distintos", "Total Reportes", "Último Reporte"]
     ws_ch.append(ch_headers)

@@ -36,26 +36,22 @@ def test_equipment_catalog_and_chronic_detection(temp_sqlite_db):
     codes = [e["codigo"] for e in temp_sqlite_db.list_equipos()]
     assert "CAL-01" in codes
 
-    # Seeded data already has EMP-SEL-02 in 2 distinct shifts -> chronic alert
     chronic = temp_sqlite_db.get_chronic_alerts(min_occurrences=2)
     assert any(c["equipo_codigo"] == "EMP-SEL-02" for c in chronic)
 
 
-def test_rollover_and_close_event(temp_sqlite_db):
-    before = temp_sqlite_db.get_open_events()
-    assert len(before) >= 2
-
-    # Save new shift -> prior open temporal/fault items increment rollover
-    temp_sqlite_db.save_shift_and_events(
+def test_rollover_ot_generation_and_tribal_history(temp_sqlite_db):
+    _, created_ots = temp_sqlite_db.save_shift_and_events(
         turno="Día (06:00 - 18:00)",
         supervisor_saliente="Sup. Turno A",
-        resumen_ejecutivo="Prueba de arrastre",
-        transcripcion="Todo ok salvo CAL-01",
+        resumen_ejecutivo="Prueba de OT y conocimiento tribal",
+        transcripcion="Válvula en manual en CAL-01",
         brechas_json="[]",
         novedades=[
             {
                 "equipo_codigo": "CAL-01",
                 "equipo": "Caldera Principal",
+                "area_responsable": "Mantenimiento",
                 "categoria": "medida_temporal",
                 "descripcion": "Válvula de purga en manual.",
                 "severidad": "alta",
@@ -63,11 +59,17 @@ def test_rollover_and_close_event(temp_sqlite_db):
             }
         ],
     )
-    after = temp_sqlite_db.get_open_events()
-    cal = next(e for e in after if e["equipo_codigo"] == "CAL-01")
-    assert cal["es_temporal"] == 1
+    assert len(created_ots) == 1
+    assert created_ots[0].startswith("OT-")
 
-    temp_sqlite_db.close_event(cal["id"], "Ing. Angelo (Admin)")
+    hist = temp_sqlite_db.get_equipment_history("CAL-01")
+    assert len(hist) == 1
+    assert hist[0]["area_responsable"] == "Mantenimiento"
+
+    answer = auditor.ask_tribal_copilot("¿Qué pasó?", hist, api_key="")
+    assert "Válvula de purga en manual" in answer
+
+    temp_sqlite_db.close_event(hist[0]["id"], "Ing. Angelo (Admin)")
     remaining_codes = [e["equipo_codigo"] for e in temp_sqlite_db.get_open_events()]
     assert "CAL-01" not in remaining_codes
 
@@ -79,8 +81,8 @@ def test_excel_report_generation(temp_sqlite_db):
 
     xlsx_bytes = exporter.build_excel_report(shifts, events, chronic)
     wb = load_workbook(BytesIO(xlsx_bytes))
-    assert wb.sheetnames == ["Novedades_y_Riesgos", "Resumen_Turnos", "Fallas_Cronicas"]
-    assert wb["Novedades_y_Riesgos"].max_row >= 2
+    assert wb.sheetnames == ["Novedades_y_OTs", "Resumen_Turnos", "Fallas_Cronicas"]
+    assert wb["Novedades_y_OTs"].max_row >= 2
 
 
 def test_system_prompt_includes_catalog():

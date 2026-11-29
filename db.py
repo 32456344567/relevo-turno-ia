@@ -110,8 +110,10 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS novedades (
                 id {pk},
                 turno_id INTEGER NOT NULL REFERENCES turnos(id),
+                ticket_codigo TEXT NOT NULL DEFAULT '',
                 equipo_codigo TEXT NOT NULL DEFAULT '',
                 equipo TEXT NOT NULL,
+                area_responsable TEXT NOT NULL DEFAULT 'Operación',
                 categoria TEXT NOT NULL,
                 descripcion TEXT NOT NULL,
                 severidad TEXT NOT NULL,
@@ -124,16 +126,20 @@ def init_db() -> None:
             )
             """
         )
-        # Migrate older local SQLite table lacking equipo_codigo
         if not pg:
             cols = [
                 r["name"]
                 for r in conn.execute("PRAGMA table_info(novedades)").fetchall()
             ]
-            if "equipo_codigo" not in cols:
-                conn.execute(
-                    "ALTER TABLE novedades ADD COLUMN equipo_codigo TEXT NOT NULL DEFAULT ''"
-                )
+            for col_name, col_def in [
+                ("equipo_codigo", "TEXT NOT NULL DEFAULT ''"),
+                ("ticket_codigo", "TEXT NOT NULL DEFAULT ''"),
+                ("area_responsable", "TEXT NOT NULL DEFAULT 'Operación'"),
+            ]:
+                if col_name not in cols:
+                    conn.execute(
+                        f"ALTER TABLE novedades ADD COLUMN {col_name} {col_def}"
+                    )
 
 
 def seed_defaults_if_empty() -> None:
@@ -222,9 +228,9 @@ def seed_defaults_if_empty() -> None:
             conn.execute(
                 _q(
                     """
-                    INSERT INTO novedades (turno_id, equipo_codigo, equipo, categoria, descripcion, severidad,
-                                           es_temporal, estado, turnos_arrastrados, creado_en)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO novedades (turno_id, ticket_codigo, equipo_codigo, equipo, area_responsable,
+                                           categoria, descripcion, severidad, es_temporal, estado, turnos_arrastrados, creado_en)
+                    VALUES (?, 'OT-0001', ?, ?, 'Mantenimiento', ?, ?, ?, ?, 'abierto', ?, ?)
                     """,
                     pg,
                 ),
@@ -233,10 +239,9 @@ def seed_defaults_if_empty() -> None:
                     "EMP-SEL-02",
                     "Selladora Vertical L2",
                     "falla_abierta",
-                    "3 micro-paradas por atasco de lámina; pendiente revisión de mordaza.",
+                    "3 micro-paradas por atasco de lámina; limpiamos mordaza a 175°C y siguió operando.",
                     "media",
                     0,
-                    "abierto",
                     1,
                     t1_time,
                 ),
@@ -278,10 +283,12 @@ def seed_defaults_if_empty() -> None:
                     ),
                 ).lastrowid
 
-            for cod, eq, cat, desc, sev, temp, arr in [
+            for ot, cod, eq, area_r, cat, desc, sev, temp, arr in [
                 (
+                    "OT-0002",
                     "PTAR-BOM-02",
                     "Bomba Dosificadora P-02",
+                    "Mantenimiento",
                     "medida_temporal",
                     "Operando en MODO MANUAL al 60% por falla en sensor de caudal.",
                     "alta",
@@ -289,10 +296,12 @@ def seed_defaults_if_empty() -> None:
                     1,
                 ),
                 (
+                    "OT-0003",
                     "EMP-SEL-02",
                     "Selladora Vertical L2",
+                    "Mantenimiento",
                     "falla_abierta",
-                    "Persisten atascos intermitentes en mordaza durante el turno nocturno.",
+                    "Persisten atascos intermitentes en mordaza durante el turno nocturno; revisar termopar.",
                     "media",
                     0,
                     0,
@@ -301,13 +310,13 @@ def seed_defaults_if_empty() -> None:
                 conn.execute(
                     _q(
                         """
-                        INSERT INTO novedades (turno_id, equipo_codigo, equipo, categoria, descripcion, severidad,
-                                               es_temporal, estado, turnos_arrastrados, creado_en)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, 'abierto', ?, ?)
+                        INSERT INTO novedades (turno_id, ticket_codigo, equipo_codigo, equipo, area_responsable,
+                                               categoria, descripcion, severidad, es_temporal, estado, turnos_arrastrados, creado_en)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'abierto', ?, ?)
                         """,
                         pg,
                     ),
-                    (t2_id, cod, eq, cat, desc, sev, temp, arr, t2_time),
+                    (t2_id, ot, cod, eq, area_r, cat, desc, sev, temp, arr, t2_time),
                 )
 
 
@@ -379,15 +388,7 @@ def add_equipo(codigo: str, nombre: str, area: str) -> None:
         )
 
 
-def toggle_equipo_activo(equipo_id: int, activo: bool) -> None:
-    with get_connection() as (conn, pg):
-        conn.execute(
-            _q("UPDATE equipos SET activo = ? WHERE id = ?", pg),
-            (1 if activo else 0, equipo_id),
-        )
-
-
-# ---------------- TURNOS & NOVEDADES ----------------
+# ---------------- TURNOS, OTs & CONOCIMIENTO TRIBAL ----------------
 def save_shift_and_events(
     turno: str,
     supervisor_saliente: str,
@@ -395,7 +396,8 @@ def save_shift_and_events(
     transcripcion: str,
     brechas_json: str,
     novedades: list[dict[str, Any]],
-) -> int:
+) -> tuple[int, list[str]]:
+    """Save shift and generate OT-XXXX work-order codes for open faults/temporal measures."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     fecha_str = datetime.now().strftime("%Y-%m-%d")
 
@@ -407,6 +409,9 @@ def save_shift_and_events(
             WHERE estado = 'abierto' AND categoria IN ('medida_temporal', 'falla_abierta')
             """
         )
+
+        max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM novedades").fetchone()
+        next_num = int(max_row["m"] if pg else max_row[0]) + 1
 
         insert_sql = (
             "INSERT INTO turnos (fecha, turno, supervisor_saliente, resumen_ejecutivo, "
@@ -443,22 +448,33 @@ def save_shift_and_events(
                 ).lastrowid
             )
 
+        created_ots: list[str] = []
         for item in novedades:
-            estado = "cerrado" if item["categoria"] == "resuelto" else "abierto"
+            cat = item["categoria"]
+            estado = "cerrado" if cat == "resuelto" else "abierto"
+            needs_ot = cat in ("medida_temporal", "falla_abierta")
+            ticket_codigo = f"OT-{next_num:04d}" if needs_ot else ""
+            if needs_ot:
+                created_ots.append(ticket_codigo)
+            next_num += 1
+
             conn.execute(
                 _q(
                     """
-                    INSERT INTO novedades (turno_id, equipo_codigo, equipo, categoria, descripcion,
-                                           severidad, es_temporal, estado, turnos_arrastrados, creado_en)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    INSERT INTO novedades (turno_id, ticket_codigo, equipo_codigo, equipo, area_responsable,
+                                           categoria, descripcion, severidad, es_temporal, estado,
+                                           turnos_arrastrados, creado_en)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     pg,
                 ),
                 (
                     turno_id,
+                    ticket_codigo,
                     (item.get("equipo_codigo") or "").strip().upper(),
                     item["equipo"],
-                    item["categoria"],
+                    item.get("area_responsable") or "Operación",
+                    cat,
                     item["descripcion"],
                     item["severidad"],
                     1 if item["es_temporal"] else 0,
@@ -466,7 +482,7 @@ def save_shift_and_events(
                     now_str,
                 ),
             )
-        return turno_id
+        return turno_id, created_ots
 
 
 def get_open_events() -> list[dict[str, Any]]:
@@ -506,6 +522,26 @@ def get_chronic_alerts(min_occurrences: int = 2) -> list[dict[str, Any]]:
                 pg,
             ),
             (min_occurrences,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_equipment_history(equipo_codigo: str, limit: int = 15) -> list[dict[str, Any]]:
+    """Return chronological history of a specific equipment for tribal-knowledge lookup."""
+    with get_connection() as (conn, pg):
+        rows = conn.execute(
+            _q(
+                """
+                SELECT n.*, t.fecha, t.turno, t.supervisor_saliente
+                FROM novedades n
+                JOIN turnos t ON n.turno_id = t.id
+                WHERE UPPER(n.equipo_codigo) = UPPER(?) OR LOWER(n.equipo) LIKE LOWER(?)
+                ORDER BY n.id DESC
+                LIMIT ?
+                """,
+                pg,
+            ),
+            (equipo_codigo.strip(), f"%{equipo_codigo.strip()}%", limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
